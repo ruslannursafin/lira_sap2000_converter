@@ -150,6 +150,58 @@
       return res;
     }
 
+    function validateAreaBoundary(area, nodeById) {
+      const fail = reason => { throw new Error('Пластина ЛИРА №' + area.origId + ': ' + reason); };
+      const pts = area.joints.map(id => nodeById.get(id));
+      if (pts.some(p => !p)) fail('не найдены узлы ' + area.joints.filter(id => !nodeById.has(id)).join(', '));
+
+      // Центрируем и нормируем координаты: допуск не зависит от положения или единиц модели.
+      const delta = pts.map(p => [p.x - pts[0].x, p.y - pts[0].y, p.z - pts[0].z]);
+      const scale = Math.max(...delta.flat().map(Math.abs));
+      const eps = 1e-10;
+      if (!(scale > 0) || !Number.isFinite(scale)) fail('некорректные координаты или совпадающие вершины');
+      const q = delta.map(v => v.map(c => c / scale));
+      let normal = [0, 0, 0], magnitude = 0;
+      for (let i = 1; i < q.length; i++) {
+        for (let j = i + 1; j < q.length; j++) {
+          const [a, b, c] = q[i], [d, e, f] = q[j];
+          const n = [b*f - c*e, c*d - a*f, a*e - b*d];
+          const m = Math.hypot(...n);
+          if (m > magnitude) { normal = n; magnitude = m; }
+        }
+      }
+      if (magnitude <= eps) fail('вырожденный контур');
+      // Проецируем на наиболее устойчивую плоскость для проверки, но порядок обхода не меняем:
+      // в SAP2000 он определяет направление местной оси +3.
+      const drop = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
+      const uv = q.map(v => v.filter((_, i) => i !== drop));
+      for (let i = 0; i < uv.length; i++) {
+        for (let j = i + 1; j < uv.length; j++) {
+          if (Math.hypot(uv[i][0] - uv[j][0], uv[i][1] - uv[j][1]) <= eps) {
+            fail('совпадающие вершины в проекции контура');
+          }
+        }
+      }
+      const turn = (a, b, c) => (b[0] - a[0])*(c[1] - a[1]) - (b[1] - a[1])*(c[0] - a[0]);
+      const sign = v => v > eps ? 1 : v < -eps ? -1 : 0;
+      const on = (a, b, c) => [0, 1].every(i =>
+        c[i] >= Math.min(a[i], b[i]) - eps && c[i] <= Math.max(a[i], b[i]) + eps);
+      const crosses = (a, b, c, d) => {
+        const s = sign(turn(a, b, c)), t = sign(turn(a, b, d));
+        const u = sign(turn(c, d, a)), v = sign(turn(c, d, b));
+        return (s*t < 0 && u*v < 0) ||
+          (!s && on(a, b, c)) || (!t && on(a, b, d)) ||
+          (!u && on(c, d, a)) || (!v && on(c, d, b));
+      };
+      if (uv.length === 4) {
+        const [a, b, c, d] = uv;
+        if (crosses(a, b, c, d) || crosses(b, c, d, a)) fail('самопересечение контура');
+      }
+      if (uv.some((a, i) => !sign(turn(a, uv[(i + 1) % uv.length], uv[(i + 2) % uv.length])))) {
+        fail('три соседние вершины лежат на одной прямой в проекции');
+      }
+    }
+
     function parseLiraTxt(text) {
       const lines = text.split(/\r?\n/);
       const sectionNames = [
@@ -198,21 +250,7 @@
         }
       });
 
-      // Упорядочим вершины пластин по углу в XY, чтобы избежать самопересечений
-      areas.forEach(a => {
-        const pts = a.joints.map(id => nodeById.get(id)).filter(Boolean);
-        if (pts.length !== a.joints.length) return;
-        const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
-        const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-        const ordered = a.joints
-          .map((id, idx) => ({
-            id,
-            ang: Math.atan2(pts[idx].y - cy, pts[idx].x - cx)
-          }))
-          .sort((p, q) => p.ang - q.ang)
-          .map(p => p.id);
-        a.joints = ordered;
-      });
+      areas.forEach(area => validateAreaBoundary(area, nodeById));
       frames.sort((a, b) => a.id - b.id);
       areas.sort((a, b) => a.id - b.id);
 
@@ -664,6 +702,8 @@
     }
 
     document.getElementById('convertBtn').onclick = () => {
+      lastS2K = '';
+      document.getElementById('output').value = '';
       try {
         const inputText = document.getElementById('input').value;
         if (!inputText.trim()) { setStatus('Пустой входной текст'); return; }
@@ -707,7 +747,7 @@
     };
 
     document.getElementById('downloadBtn').onclick = () => {
-      const txt = lastS2K || document.getElementById('output').value;
+      const txt = lastS2K;
       if (!txt || !txt.trim()) { setStatus('Нет данных для сохранения'); return; }
       const blob = new Blob([txt], { type: 'text/plain' });
       const a = document.createElement('a');
